@@ -41,6 +41,17 @@ def parse_args():
     p.add_argument("--model", required=True, help="HF repo or local checkpoint")
     p.add_argument("--revision", default=None)
     p.add_argument("--dataset", required=True, help="HF dataset name or local path")
+    p.add_argument(
+        "--dataset_format",
+        choices=("auto", "hf", "csv"),
+        default="auto",
+        help="Dataset source format (auto detects CSV paths)",
+    )
+    p.add_argument(
+        "--eval_file",
+        default=None,
+        help="Optional CSV file for evaluation (used with CSV datasets)",
+    )
     p.add_argument("--dataset_config", default=None, help="Dataset config name")
     p.add_argument("--output_dir", required=True)
     p.add_argument("--max_length", type=int, default=2048,
@@ -55,7 +66,14 @@ def parse_args():
     p.add_argument("--lr", type=float, default=2e-5)
     p.add_argument("--weight_decay", type=float, default=0.01)
     p.add_argument("--warmup_ratio", type=float, default=0.1)
-    p.add_argument("--bf16", action="store_true", default=True)
+    precision = p.add_mutually_exclusive_group()
+    precision.add_argument("--bf16", dest="precision", action="store_const",
+                           const="bf16", help="Use bfloat16 mixed precision")
+    precision.add_argument("--fp16", dest="precision", action="store_const",
+                           const="fp16", help="Use float16 mixed precision")
+    precision.add_argument("--fp32", dest="precision", action="store_const",
+                           const="fp32", help="Use float32")
+    p.set_defaults(precision="bf16")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--eval_split", default="test", help="Evaluation split name")
     p.add_argument("--sequence_column", default="sequence", help="Column name for sequences")
@@ -79,7 +97,11 @@ def main():
         args.model,
         revision=args.revision,
         trust_remote_code=True,
-        torch_dtype=torch.bfloat16 if args.bf16 else torch.float32,
+        torch_dtype=(
+            torch.bfloat16 if args.precision == "bf16"
+            else torch.float16 if args.precision == "fp16"
+            else torch.float32
+        ),
     )
     if model.config.pad_token_id is None:
         model.config.pad_token_id = tok.pad_token_id
@@ -102,17 +124,38 @@ def main():
         tokenized["labels"] = tokenized["input_ids"].copy()
         return tokenized
 
-    # Load dataset
-    if args.dataset_config:
-        ds = load_dataset(args.dataset, args.dataset_config)
+    # Load dataset. Using the CSV builder avoids executing dataset loading scripts.
+    dataset_format = args.dataset_format
+    if dataset_format == "auto":
+        dataset_path = args.dataset.split("?", maxsplit=1)[0].lower()
+        dataset_format = "csv" if dataset_path.endswith(".csv") else "hf"
+
+    if dataset_format == "csv":
+        if args.dataset_config:
+            raise ValueError("--dataset_config cannot be used with CSV datasets")
+        data_files = {"train": args.dataset}
+        if args.eval_file:
+            data_files[args.eval_split] = args.eval_file
+        ds = load_dataset("csv", data_files=data_files)
     else:
-        ds = load_dataset(args.dataset)
+        if args.eval_file:
+            raise ValueError("--eval_file can only be used with CSV datasets")
+        if args.dataset_config:
+            ds = load_dataset(args.dataset, args.dataset_config)
+        else:
+            ds = load_dataset(args.dataset)
+
+    if args.sequence_column not in ds["train"].column_names:
+        raise ValueError(
+            f"Sequence column {args.sequence_column!r} was not found. "
+            f"Available columns: {ds['train'].column_names}"
+        )
 
     # Tokenize dataset
     ds = ds.map(
         tokenize,
         batched=True,
-        remove_columns=[c for c in ds["train"].column_names if c != args.sequence_column]
+        remove_columns=ds["train"].column_names,
     )
 
     print(f"  train: {len(ds['train']):,} examples")
@@ -129,7 +172,8 @@ def main():
         learning_rate=args.lr,
         weight_decay=args.weight_decay,
         warmup_ratio=args.warmup_ratio,
-        bf16=args.bf16,
+        bf16=args.precision == "bf16",
+        fp16=args.precision == "fp16",
         logging_steps=50,
         eval_strategy="epoch" if args.eval_split in ds else "no",
         save_strategy="epoch",

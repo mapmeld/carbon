@@ -215,6 +215,27 @@ Example dataset structure:
 }
 ```
 
+For a local CSV, pass the file path as `--dataset`; CSV paths are detected
+automatically, or select the format explicitly with `--dataset_format csv`.
+This uses the built-in CSV loader and does not execute a dataset loading script.
+To try it in Colab, upload a CSV with a `sequence` column and run:
+
+```sh
+python training/finetuning/sft/finetune_sft.py \
+    --model HuggingFaceBio/Carbon-500M-remote \
+    --dataset /content/sequences.csv \
+    --dataset_format csv \
+    --add_dna_tag \
+    --fp16 \
+    --num_epochs 1 \
+    --batch_size 1 \
+    --grad_accum 1 \
+    --output_dir /content/sft-carbon-test
+```
+
+An optional held-out CSV can be supplied with `--eval_file`; it is loaded under
+the split named by `--eval_split` (default: `test`).
+
 ### Implementation
 
 The FNS loss is implemented in [`fns_trainer.py`](sft/fns_trainer.py) as a custom
